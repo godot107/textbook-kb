@@ -15,3 +15,6 @@ chroma_store/
 ingest_manifest.json
 excluded_sources.json
 quality_report.json
+
+# Experiment gold/quiz sets quote book passages: keep out of git
+experiments/**/*.jsonl

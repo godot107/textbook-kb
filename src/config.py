@@ -49,6 +49,13 @@ class Config:
         self.overlap_tokens = int(d.get("overlap_tokens", 64))
         self.min_chunk_chars = int(d.get("min_chunk_chars", 64))
 
+        # small-to-big piece vectors (see config.yaml `pieces:`)
+        pc = d.get("pieces", {}) or {}
+        self.pieces_enabled = bool(pc.get("enabled", False))
+        self.piece_tokens = int(pc.get("size", 128))
+        self.piece_step = int(pc.get("step", 64))
+        self.piece_overfetch = int(pc.get("overfetch", 8))
+
         self.hnsw = d.get("hnsw", {
             "space": "cosine",
             "ef_construction": 200,
@@ -70,3 +77,12 @@ class Config:
         q = d.get("quality", {})
         self.quality_max_age_days = float(q.get("max_age_days", 7))
         self.quality_check_on_load = bool(q.get("check_on_load", True))
+
+        fg = d.get("figures", {}) or {}
+        self.figures = {
+            "folders": list(fg.get("folders", ["Design"])),
+            "model": fg.get("model", "gemma3:12b"),
+            "ollama_url": fg.get("ollama_url", "http://localhost:11434"),
+            "min_cover": float(fg.get("min_cover", 0.08)),
+            "max_side": int(fg.get("max_side", 1024)),
+        }

@@ -11,7 +11,7 @@ source_dir: /media/williemaize/HDD/Textbooks
 # SSD-vs-NVMe difference is negligible for a corpus this size.
 # NOTE: this SSD is NTFS (mounted at /mnt/ssd). SQLite-WAL was smoke-tested OK
 # there, and the store is rebuildable from the PDFs, so this is fine.
-chroma_path: /mnt/ssd/textbook-kb
+chroma_path: /mnt/ssd/textbook-kb-v2   # 2026-12-19 switched (hybrid pieces); rollback: /mnt/ssd/textbook-kb + pieces.enabled false
 collection_name: textbooks
 
 # ---------------------------------------------------------------------------
@@ -47,6 +47,22 @@ use_fp16: true          # halves VRAM on the 6 GB 1660; little speed change on G
 max_tokens: 480
 overlap_tokens: 64
 min_chunk_chars: 64     # drop tiny fragments (page numbers, running headers)
+
+# ---------------------------------------------------------------------------
+# Small-to-big piece vectors. Besides each chunk's own vector, ingest embeds
+# small overlapping pieces of it (kind="piece", metadata parent=<chunk id>).
+# Search scores a chunk by the BEST of its vectors and returns the whole chunk.
+# Why: BGE weights the start of a text most, so content near the end of a
+# 480-token chunk was hard to find (hit@5 0.77 at the start vs 0.62 at the end,
+# same text). Measured on Machine-Learning/ (experiments/context_chunking):
+# MRR +0.029 on the passage gold set, +0.121 on the position quiz, chunk-end
+# content 0.60 -> 0.79. Costs ~5x vectors. Needs a full re-ingest to turn on.
+# ---------------------------------------------------------------------------
+pieces:
+  enabled: true         # true only for a store ingested with pieces (v2 is)
+  size: 128             # tokens per piece
+  step: 64              # a new piece every 64 tokens (50% overlap)
+  overfetch: 8          # ANN candidates = candidate_k x overfetch (pieces crowd results)
 
 # ---------------------------------------------------------------------------
 # HNSW index — applied only when the collection is first created
@@ -87,3 +103,16 @@ rerank:
 quality:
   max_age_days: 7       # re-scan if the cached report is older than this
   check_on_load: true   # run the lightweight health check when the server starts
+
+# ---------------------------------------------------------------------------
+# Figure captioning (`cli.py figures`) — makes pictures in design books searchable.
+# Pages whose images cover >= min_cover of the page are rendered (max_side px),
+# described by a LOCAL Ollama vision model with the page text as context, embedded
+# with the same BGE model, and stored as kind="figure" entries. Nothing leaves the PC.
+# ---------------------------------------------------------------------------
+figures:
+  folders: [Design, Film-Editing]
+  model: gemma3:12b
+  ollama_url: http://localhost:11434
+  min_cover: 0.08
+  max_side: 1024

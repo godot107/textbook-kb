@@ -27,17 +27,41 @@ class Chunker:
     def _ntok(self, text):
         return len(self.tok.encode(text, add_special_tokens=False))
 
-    def _split_oversized(self, text):
-        """Split a paragraph that alone exceeds the token budget into windows."""
-        ids = self.tok.encode(text, add_special_tokens=False)
-        if len(ids) <= self.max_tokens:
-            return [text]
+    def _windows(self, text, size, step):
+        """Slices of `text` holding `size` tokens each, starting every `step`
+        tokens. Cut from the ORIGINAL string via the tokenizer's character
+        offsets: decoding token ids instead would come back lowercased and
+        re-spaced, because the BGE tokenizer is uncased."""
+        offs = self.tok(text, add_special_tokens=False,
+                        return_offsets_mapping=True)["offset_mapping"]
+        n = len(offs)
         out = []
-        for i in range(0, len(ids), self.max_tokens):
-            piece = self.tok.decode(ids[i:i + self.max_tokens]).strip()
+        for i in range(0, max(n, 1), step):
+            seg = offs[i:i + size]
+            if not seg:
+                break
+            piece = text[seg[0][0]:seg[-1][1]].strip()
             if piece:
                 out.append(piece)
+            if i + size >= n:
+                break
         return out
+
+    def _split_oversized(self, text):
+        """Split a paragraph that alone exceeds the token budget into windows."""
+        if self._ntok(text) <= self.max_tokens:
+            return [text]
+        return self._windows(text, self.max_tokens, self.max_tokens)
+
+    def pieces(self, text, size=128, step=64):
+        """Small overlapping pieces of a chunk, embedded as extra search vectors
+        ("small-to-big"). BGE weights the start of a text most, so a sentence
+        near the end of a 480-token chunk is hard to find from the chunk's single
+        vector; with pieces, every sentence sits near the start of some piece.
+        A chunk no longer than one piece gets none (its own vector covers it)."""
+        if self._ntok(text) <= size:
+            return []
+        return self._windows(text, size, step)
 
     def chunk_pages(self, pages):
         units = []

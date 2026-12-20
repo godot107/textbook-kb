@@ -125,11 +125,14 @@ def health_on_load(coll, cfg):
             rep = None
     stale = (
         rep is None
-        or rep.get("total_chunks") != count
+        # compare like with like: coll.count() includes piece vectors, which
+        # the audit skips, so key staleness on the store's vector count
+        or rep.get("vectors", rep.get("total_chunks")) != count
         or (time.time() - rep.get("generated_at", 0)) > cfg.quality_max_age_days * 86400
     )
     if stale:
         rep = audit(coll, deep=False)
+        rep["vectors"] = count
         try:
             path.write_text(json.dumps(rep, indent=2))
         except Exception as e:  # noqa: BLE001 — never block startup on cache write

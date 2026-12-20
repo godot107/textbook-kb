@@ -6,6 +6,7 @@ Tools:
   list_sources        — what books are in the store (+ chunk counts).
   get_toc             — a book's table of contents (for chapter-level questions).
   expand_context      — neighbouring chunks around a hit (small-to-big retrieval).
+  verify_quote        — check that a quoted sentence really is on the cited page.
   data_quality_report — duplicates / junk titles / suspect extraction.
   collection_info     — name, vector count, store path.
 
@@ -65,13 +66,19 @@ def search_textbooks(
     contains: Optional[str] = None,
     rerank: Optional[bool] = None,
     diversify: Optional[bool] = None,
+    folder: Optional[str] = None,
+    kind: Optional[str] = None,
 ) -> str:
-    """Semantic search over Willie's data-science textbook library.
+    """Semantic search over Willie's textbook library (data science, plus
+    Marketing/ and Design/ books for social analytics and card design).
 
     Pipeline: pull a wide candidate set with the ANN index, drop anything below
     the relevance floor, rerank with a cross-encoder, then diversify (MMR) so
     near-duplicate passages don't crowd out the answer. Each hit cites its book,
-    page range, and scores.
+    page range, and scores. Hits come best first; keep that order when you work
+    from them (readers favour what comes first). To support an answer with a
+    quote, copy one sentence from a hit word for word and check it with
+    verify_quote before presenting it.
 
     Args:
         query: Natural-language question or topic.
@@ -80,13 +87,18 @@ def search_textbooks(
         contains: Require this exact substring to appear in returned chunks.
         rerank: Override cross-encoder reranking (default: config).
         diversify: Override MMR diversification (default: config).
+        folder: Only books under this top folder, e.g. "Design", "Marketing",
+            "Causal-Inference" (see list_sources paths).
+        kind: "figure" = only descriptions of book illustrations (Design books;
+            written by a local vision model, cite as such), "text" = only
+            passages; default both.
     """
     _ensure_loaded()
     with contextlib.redirect_stdout(sys.stderr):
         from src.retrieve import format_hits
         hits = _state["retriever"].search(
             query, k=k, source=source, contains=contains,
-            rerank=rerank, mmr=diversify,
+            rerank=rerank, mmr=diversify, folder=folder, kind=kind,
         )
     return format_hits(hits)
 
@@ -133,6 +145,27 @@ def expand_context(source: str, chunk_index: Optional[int] = None,
 
 
 @mcp.tool()
+def verify_quote(quote: str, source: str, page: Optional[int] = None) -> str:
+    """Source grounding: check that `quote` appears word for word in the book
+    `source` (exact path from search results), on or next to `page`. Use it
+    before presenting a quoted sentence as support for an answer: cite one
+    sentence copied from a search hit and confirm it here. Matching ignores
+    case, punctuation and PDF hyphenation; quotes under ~20 characters can't
+    be verified. Returns FOUND with the chunk's pages, or NOT FOUND."""
+    _ensure_loaded()
+    with contextlib.redirect_stdout(sys.stderr):
+        from src.grounding import verify_quote as _vq
+        r = _vq(_state["retriever"].coll, quote, source, page=page)
+    if r["found"]:
+        ps, pe = r["pages"]
+        pages = f"p.{ps}" if ps == pe else f"pp.{ps}-{pe}"
+        return f"FOUND in {source} ({pages}, chunk_index={r['chunk_index']})"
+    where = f"within a page of p.{page}" if page is not None else "anywhere in the book"
+    return (f"NOT FOUND {where} in {source}. Do not present it as a quote; "
+            "re-read the passage and copy a sentence exactly.")
+
+
+@mcp.tool()
 def data_quality_report(deep: bool = False) -> str:
     """Report corpus health: duplicate books, junk/empty embedded titles, and
     (with deep=True) sources with suspect/garbled text extraction."""
@@ -148,8 +181,10 @@ def collection_info() -> str:
     """Report the textbook-kb collection name, vector count, and store path."""
     _ensure_loaded()
     cfg = _state["cfg"]
+    extra = (" (chunk vectors + small-to-big piece vectors)"
+             if cfg.pieces_enabled else "")
     return (f"Collection '{cfg.collection_name}': "
-            f"{_state['retriever'].coll.count()} chunks @ {cfg.chroma_path}")
+            f"{_state['retriever'].coll.count()} vectors{extra} @ {cfg.chroma_path}")
 
 
 if __name__ == "__main__":

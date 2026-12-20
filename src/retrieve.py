@@ -28,8 +28,16 @@ class Retriever:
         ) if cfg.rerank_enabled else None
 
     # -- main search -------------------------------------------------------
+    def _sources_in(self, folder):
+        """Source paths under a top-level folder (cached; Chroma has no prefix filter)."""
+        if not hasattr(self, "_src_cache"):
+            from src.store import iter_metadata
+            self._src_cache = sorted({m.get("source", "") for m in iter_metadata(self.coll)})
+        pre = folder.strip("/") + "/"
+        return [s for s in self._src_cache if s.startswith(pre)]
+
     def search(self, text, k=5, source=None, contains=None,
-               rerank=None, mmr=None, min_sim=None):
+               rerank=None, mmr=None, min_sim=None, folder=None, kind=None):
         cfg = self.cfg
         rerank = cfg.rerank_enabled if rerank is None else rerank
         mmr = cfg.mmr_enabled if mmr is None else mmr
@@ -37,17 +45,34 @@ class Retriever:
         cand_k = max(cfg.candidate_k, k)
 
         qemb = self.embedder.embed_query(text)
-        where = {"source": source} if source else None
+        clauses = []
+        if source:
+            clauses.append({"source": source})
+        elif folder:
+            srcs = self._sources_in(folder)
+            if not srcs:
+                return []
+            clauses.append({"source": {"$in": srcs}})
+        if kind == "figure":
+            clauses.append({"kind": "figure"})
+        where = (clauses[0] if len(clauses) == 1
+                 else {"$and": clauses} if clauses else None)
         where_document = {"$contains": contains} if contains else None
+        use_pieces = cfg.pieces_enabled and kind != "figure"
         res = self.coll.query(
             query_embeddings=[qemb.tolist()],
-            n_results=cand_k,
+            # pieces crowd the candidate list (~5 per chunk), so over-fetch
+            n_results=cand_k * (cfg.piece_overfetch if use_pieces else 1),
             where=where,
             where_document=where_document,
             include=["documents", "metadatas", "distances", "embeddings"],
         )
         hits = self._to_hits(res)
+        if use_pieces:
+            hits = self._group_pieces(hits)[:cand_k]
         hits = [h for h in hits if h["sim"] >= min_sim]
+        if kind == "text":
+            hits = [h for h in hits if h["kind"] != "figure"]
         if not hits:
             return []
 
@@ -66,25 +91,63 @@ class Retriever:
             hits = hits[:k]
         return hits
 
+    def _group_pieces(self, hits):
+        """Small-to-big: map piece hits to their parent chunk, score each chunk
+        by the BEST of its own vector and its pieces' vectors, and return the
+        chunks (fetching any parent that wasn't itself a candidate)."""
+        best, chunks = {}, {}
+        for h in hits:
+            pid = h["meta"].get("parent") if h["kind"] == "piece" else h["id"]
+            if not pid:
+                continue
+            if h["kind"] != "piece":
+                chunks[pid] = h
+            if pid not in best or h["sim"] > best[pid][0]:
+                best[pid] = (h["sim"], h["kind"] == "piece")
+        missing = [pid for pid in best if pid not in chunks]
+        if missing:
+            got = self.coll.get(ids=missing,
+                                include=["documents", "metadatas", "embeddings"])
+            embs = got.get("embeddings")
+            for i, (pid, doc, meta) in enumerate(zip(got["ids"], got["documents"],
+                                                     got["metadatas"])):
+                chunks[pid] = self._make_hit(pid, doc, meta, 0.0,
+                                             embs[i] if embs is not None else None)
+        out = []
+        for pid, (sim, via_piece) in best.items():
+            if pid in chunks:
+                h = chunks[pid]
+                h["sim"], h["via_piece"] = sim, via_piece
+                out.append(h)
+        out.sort(key=lambda h: h["sim"], reverse=True)
+        return out
+
+    @staticmethod
+    def _make_hit(id_, doc, meta, sim, emb):
+        return {
+            "id": id_,
+            "text": doc,
+            "meta": meta,
+            "sim": sim,
+            "rerank": None,
+            "emb": np.asarray(emb, dtype=np.float32) if emb is not None else None,
+            "title": clean_title(meta.get("source", ""), meta.get("title", "")),
+            "source": meta.get("source", "?"),
+            "page_start": meta.get("page_start"),
+            "page_end": meta.get("page_end"),
+            "kind": meta.get("kind", "text"),
+            "chunk_index": meta.get("chunk_index"),
+        }
+
     def _to_hits(self, res):
+        ids = (res.get("ids") or [[]])[0]
         docs = (res.get("documents") or [[]])[0]
         metas = (res.get("metadatas") or [[]])[0]
         dists = (res.get("distances") or [[]])[0]
         embs = (res.get("embeddings") or [[]])[0]
-        hits = []
-        for i, (doc, meta, dist) in enumerate(zip(docs, metas, dists)):
-            hits.append({
-                "text": doc,
-                "meta": meta,
-                "sim": 1.0 - dist,            # cosine distance -> similarity
-                "rerank": None,
-                "emb": np.asarray(embs[i], dtype=np.float32) if len(embs) else None,
-                "title": clean_title(meta.get("source", ""), meta.get("title", "")),
-                "source": meta.get("source", "?"),
-                "page_start": meta.get("page_start"),
-                "page_end": meta.get("page_end"),
-            })
-        return hits
+        return [self._make_hit(ids[i], doc, meta, 1.0 - dist,   # cosine dist -> sim
+                               embs[i] if len(embs) else None)
+                for i, (doc, meta, dist) in enumerate(zip(docs, metas, dists))]
 
     @staticmethod
     def _mmr(qemb, hits, k, lam):
@@ -130,7 +193,8 @@ class Retriever:
             anchor = self.coll.get(
                 where={"$and": [{"source": source},
                                 {"page_start": {"$lte": page}},
-                                {"page_end": {"$gte": page}}]},
+                                {"page_end": {"$gte": page}},
+                                {"chunk_index": {"$gte": 0}}]},
                 include=["metadatas"], limit=1,
             )
             metas = anchor.get("metadatas") or []
@@ -176,6 +240,37 @@ def format_hits(hits):
         snippet = " ".join(h["text"].split())
         if len(snippet) > 400:
             snippet = snippet[:400] + "…"
-        out.append(f"[{i}] {h['title']} ({pages})  {score}\n"
-                   f"    source: {h['source']}\n    {snippet}")
+        tag = "  [FIGURE description]" if h.get("kind") == "figure" else ""
+        loc = f"  chunk_index={h['chunk_index']}" if h.get("chunk_index") is not None else ""
+        out.append(f"[{i}] {h['title']} ({pages})  {score}{tag}\n"
+                   f"    source: {h['source']}{loc}\n    {snippet}")
     return "\n\n".join(out)
+
+
+def format_refs(retr, queries, folders, k=2, chars=600):
+    """Markdown digest: for each query, the top hits in each folder, deduplicated
+    across queries by (source, page, kind). Every excerpt carries its citation."""
+    seen, out = set(), []
+    for q in queries:
+        rows = []
+        for folder in folders:
+            for h in retr.search(q, k=k, folder=folder):
+                key = (h["source"], h["page_start"], h["kind"])
+                if key in seen:
+                    continue
+                seen.add(key)
+                rows.append(h)
+        if not rows:
+            continue
+        out.append(f"### {q}")
+        for h in rows:
+            ps, pe = h["page_start"], h["page_end"]
+            pages = f"p.{ps}" if ps == pe else f"pp.{ps}-{pe}"
+            what = ("figure description (written by a local vision model)"
+                    if h["kind"] == "figure" else "passage")
+            text = " ".join(h["text"].split())
+            if len(text) > chars:
+                text = text[:chars] + "…"
+            out.append(f"- **{h['title']}, {pages}** ({what}, sim {h['sim']:.2f}): {text}")
+        out.append("")
+    return "\n".join(out) if out else "No references above the relevance floor."

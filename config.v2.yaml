@@ -1,0 +1,118 @@
+# ---------------------------------------------------------------------------
+# Textbook knowledge base configuration
+# Paths may be absolute or relative to this file.
+# ---------------------------------------------------------------------------
+
+# Where your textbook PDFs live (HDD — slow reads, but ingest is a one-time cost).
+source_dir: /media/williemaize/HDD/Textbooks
+
+# Where the Chroma vector store lives.
+# A SATA SSD is plenty: the HNSW index is loaded into RAM at query time, so the
+# SSD-vs-NVMe difference is negligible for a corpus this size.
+# NOTE: this SSD is NTFS (mounted at /mnt/ssd). SQLite-WAL was smoke-tested OK
+# there, and the store is rebuildable from the PDFs, so this is fine.
+chroma_path: /mnt/ssd/textbook-kb-v2
+collection_name: textbooks
+
+# ---------------------------------------------------------------------------
+# Model cache
+# Where HuggingFace model weights live. Co-located with the vector store on the
+# SSD so everything for this KB sits in one managed, rebuildable place (and off
+# the OS drive). This SSD is NTFS, where the HF hub's snapshot->blob SYMLINKS are
+# fragile, so the code sets HF_HUB_DISABLE_SYMLINKS=1 and the models are written
+# as real files. Leave null to fall back to the default ~/.cache/huggingface.
+# ---------------------------------------------------------------------------
+models_dir: /mnt/ssd/hf-cache
+
+# Run HF fully offline (load cached weights, never reach huggingface.co). Default
+# true: the models above are already cached, and without this a HEAD to the hub on
+# model load (e.g. probing for adapter_config.json) turns a DNS failure into a hard
+# crash instead of a cache hit. Set false (or export HF_HUB_OFFLINE=0) only when you
+# need to download a new model/reranker.
+offline: true
+
+# ---------------------------------------------------------------------------
+# Embedding model
+# ---------------------------------------------------------------------------
+model_name: BAAI/bge-large-en-v1.5
+device: auto            # auto | cuda | cpu
+# BGE retrieval needs this instruction on QUERIES only (never on stored passages):
+query_prefix: "Represent this sentence for searching relevant passages: "
+batch_size: 64          # embedding batch; measured ~2.3 GB at 16, ~2.6 GB at 32 (inference is light), so 64 fits easily in 6 GB. Lower on OOM.
+use_fp16: true          # halves VRAM on the 6 GB 1660; little speed change on GTX 16-series
+
+# ---------------------------------------------------------------------------
+# Chunking (bge-large max context is 512 tokens)
+# ---------------------------------------------------------------------------
+max_tokens: 480
+overlap_tokens: 64
+min_chunk_chars: 64     # drop tiny fragments (page numbers, running headers)
+
+# ---------------------------------------------------------------------------
+# Small-to-big piece vectors. Besides each chunk's own vector, ingest embeds
+# small overlapping pieces of it (kind="piece", metadata parent=<chunk id>).
+# Search scores a chunk by the BEST of its vectors and returns the whole chunk.
+# Why: BGE weights the start of a text most, so content near the end of a
+# 480-token chunk was hard to find (hit@5 0.77 at the start vs 0.62 at the end,
+# same text). Measured on Machine-Learning/ (experiments/context_chunking):
+# MRR +0.029 on the passage gold set, +0.121 on the position quiz, chunk-end
+# content 0.60 -> 0.79. Costs ~5x vectors. Needs a full re-ingest to turn on.
+# ---------------------------------------------------------------------------
+pieces:
+  enabled: true         # this store is ingested with pieces
+  size: 128             # tokens per piece
+  step: 64              # a new piece every 64 tokens (50% overlap)
+  overfetch: 8          # ANN candidates = candidate_k x overfetch (pieces crowd results)
+
+# ---------------------------------------------------------------------------
+# HNSW index — applied only when the collection is first created
+# ---------------------------------------------------------------------------
+hnsw:
+  space: cosine         # BGE is trained for cosine similarity
+  ef_construction: 200  # higher = better recall, slower one-time build
+  max_neighbors: 32     # graph degree (M); higher = better recall, more RAM/disk
+  ef_search: 80         # higher = better recall, slower per query
+
+# ---------------------------------------------------------------------------
+# Retrieval pipeline (over-fetch -> floor -> rerank -> diversify -> top-k)
+# ---------------------------------------------------------------------------
+retrieval:
+  candidate_k: 40       # how many ANN candidates to pull before rerank/MMR
+  min_sim: 0.30         # drop candidates below this cosine sim (kills junk; lets
+                        # the tool honestly return "nothing relevant")
+  mmr_lambda: 0.6       # 1.0 = pure relevance, 0.0 = pure diversity. Diversity
+                        # counters near-duplicate passages dominating the top-k.
+  mmr_enabled: true
+
+# Cross-encoder reranker — re-scores the candidate set with full query+passage
+# attention. Lazy-loaded on first use; if the model can't load (offline/OOM)
+# retrieval silently falls back to dense-only ranking.
+# DEFAULT OFF: on the current source-level gold set bge-reranker-base regressed
+# MRR (0.596->0.525). That metric can't see content-precision gains, so this is
+# "unproven", not "proven bad" — enable per call (--rerank / rerank=True) to try
+# it. Before defaulting it on, upgrade to bge-reranker-v2-m3 and validate with a
+# passage/relevance-level gold set (see TODO).
+rerank:
+  enabled: false
+  model_name: BAAI/bge-reranker-base   # upgrade: BAAI/bge-reranker-v2-m3 (bigger, multilingual)
+  batch_size: 32
+
+# ---------------------------------------------------------------------------
+# Data-quality health check (runs on MCP load when the cached report is stale)
+# ---------------------------------------------------------------------------
+quality:
+  max_age_days: 7       # re-scan if the cached report is older than this
+  check_on_load: true   # run the lightweight health check when the server starts
+
+# ---------------------------------------------------------------------------
+# Figure captioning (`cli.py figures`) — makes pictures in design books searchable.
+# Pages whose images cover >= min_cover of the page are rendered (max_side px),
+# described by a LOCAL Ollama vision model with the page text as context, embedded
+# with the same BGE model, and stored as kind="figure" entries. Nothing leaves the PC.
+# ---------------------------------------------------------------------------
+figures:
+  folders: [Design, Film-Editing]
+  model: gemma3:12b
+  ollama_url: http://localhost:11434
+  min_cover: 0.08
+  max_side: 1024

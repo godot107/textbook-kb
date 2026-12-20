@@ -13,19 +13,35 @@ from src.titles import clean_title
 _PAGE = 2000
 
 
-def iter_metadata(coll, include=("metadatas",)):
-    """Yield metadata dicts (and optionally documents) across the whole store."""
-    total = coll.count()
-    off = 0
+def iter_metadata(coll, include=("metadatas",), pieces=False):
+    """Yield metadata dicts (and optionally documents) across the whole store.
+
+    Small-to-big piece vectors (kind="piece") are skipped unless pieces=True:
+    they are extra search vectors for chunks already counted, so book stats,
+    duplicate detection and the quality audit must not see them twice.
+
+    Skipping happens in the query, not in Python: text chunks are the rows with
+    a chunk_index, figures have kind="figure", pieces have neither filter's
+    key. Chroma pages by OFFSET (each page rescans the rows before it), so
+    reading ~0.5M piece rows only to drop them made a full scan of the v2
+    store take many minutes on the NTFS SSD."""
     want_docs = "documents" in include
-    inc = list(include)
-    while off < total:
-        got = coll.get(include=inc, limit=_PAGE, offset=off)
-        metas = got.get("metadatas") or []
-        docs = got.get("documents") or [None] * len(metas)
-        for m, d in zip(metas, docs):
-            yield (m, d) if want_docs else m
-        off += _PAGE
+    inc = list(dict.fromkeys(list(include) + ["metadatas"]))
+    wheres = ([None] if pieces else
+              [{"chunk_index": {"$gte": 0}}, {"kind": "figure"}])
+    for where in wheres:
+        off = 0
+        while True:
+            got = coll.get(include=inc, limit=_PAGE, offset=off, where=where)
+            metas = got.get("metadatas") or []
+            if not metas:
+                break
+            docs = got.get("documents") or [None] * len(metas)
+            for m, d in zip(metas, docs):
+                yield (m, d) if want_docs else m
+            if len(metas) < _PAGE:
+                break
+            off += _PAGE
 
 
 def source_stats(coll):

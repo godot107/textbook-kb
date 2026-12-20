@@ -89,7 +89,7 @@ def ingest(cfg):
     if excluded:
         print(f"Skipping {len(excluded)} source(s) on the exclude list.")
 
-    new_chunks = 0
+    new_chunks = new_pieces = 0
     for book in tqdm(books, desc="Books"):
         rel = os.path.relpath(book, cfg.source_dir)
         if rel in excluded:
@@ -127,7 +127,29 @@ def ingest(cfg):
             _upsert_batched(coll, ids, embs, texts, metadatas)
             new_chunks += len(chunks)
 
+            if cfg.pieces_enabled:
+                # small-to-big: extra vectors for small pieces of each chunk.
+                # No chunk_index on purpose: expand_context and anything that
+                # walks chunks by index must never see them.
+                p_ids, p_texts, p_meta = [], [], []
+                for i, c in enumerate(chunks):
+                    for j, piece in enumerate(chunker.pieces(
+                            c["text"], cfg.piece_tokens, cfg.piece_step)):
+                        p_ids.append(f"{ids[i]}:p{j}")
+                        p_texts.append(piece)
+                        p_meta.append({"source": rel, "title": meta["title"],
+                                       "page_start": c["page_start"],
+                                       "page_end": c["page_end"],
+                                       "kind": "piece", "parent": ids[i]})
+                if p_ids:
+                    p_embs = embedder.embed_documents(
+                        p_texts, batch_size=cfg.batch_size * 2).tolist()
+                    _upsert_batched(coll, p_ids, p_embs, p_texts, p_meta)
+                    new_pieces += len(p_ids)
+
         manifest[rel] = fp
         manifest_path.write_text(json.dumps(manifest, indent=2))
 
-    print(f"Done. Added/updated {new_chunks} chunks. Collection holds {coll.count()} total.")
+    extra = f" + {new_pieces} piece vectors" if cfg.pieces_enabled else ""
+    print(f"Done. Added/updated {new_chunks} chunks{extra}. "
+          f"Collection holds {coll.count()} vectors total.")
