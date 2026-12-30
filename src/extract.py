@@ -18,9 +18,13 @@ fitz.TOOLS.mupdf_display_errors(False)
 _WS = re.compile(r"[ \t]+")
 _MULTINL = re.compile(r"\n{3,}")
 _HYPHEN = re.compile(r"(\w)-\n(\w)")  # join words split across a line break
+# Download-site stamp on a line of its own (repeated on most pages of some PDFs;
+# it adds noise to every chunk vector). Whole-line only, so prose is untouched.
+_WATERMARK = re.compile(r"^[ \t]*OceanofPDF\.com[ \t]*$\n?", re.I | re.M)
 
 
 def _clean(text):
+    text = _WATERMARK.sub("", text)
     text = _HYPHEN.sub(r"\1\2", text)
     text = _WS.sub(" ", text)
     text = _MULTINL.sub("\n\n", text)

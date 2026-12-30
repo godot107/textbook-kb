@@ -82,6 +82,7 @@ we actually observed).
 
 - `config.yaml` — all paths and tunables (model cache, chunking, HNSW, retrieval, quality).
 - `src/extract.py` — PyMuPDF text extraction (PDF + EPUB, one code path) + de-hyphenation cleanup.
+  Drops download-site stamp lines (`_WATERMARK`, 2026-12-29); books ingested earlier keep theirs until re-indexed.
 - `src/chunk.py` — token-aware, page-tracking chunker (480-token budget, 64 overlap) +
   `pieces()` for small-to-big. Oversized paragraphs are cut from the original string by
   tokenizer offsets (until 2026-12-18 they were decoded from token ids, which stored them
